@@ -51,7 +51,7 @@ test("supervisor restores only active-branch overrides, review keys and handoffs
     await api.emit("session_tree", {}, context);
     await api.commands.get("worker-model").handler("", context);
     assert.match(notices.at(-1), /worker-a:low/);
-    const promptA = { prompt: "", systemPromptOptions: { sections: {} } };
+    const promptA = { messageType: "user", prompt: "", systemPromptOptions: { sections: {} } };
     await api.emit("before_agent_start", promptA, context);
     assert.match(promptA.systemPromptOptions.sections.workflow_handoffs, /branch-a/);
     assert.doesNotMatch(promptA.systemPromptOptions.sections.workflow_handoffs, /branch-b/);
@@ -68,10 +68,14 @@ test("supervisor restores only active-branch overrides, review keys and handoffs
     assert.match(notices.at(-1), /worker-b:medium/);
     // A's completed review and pending calls cannot suppress this branch's review.
     assert.equal(await api.emit("tool_call", { ...reviewCall, toolCallId: "review-b" }, context), undefined);
-    const promptB = { prompt: "", systemPromptOptions: { sections: {} } };
+    const promptB = { messageType: "user", prompt: "", systemPromptOptions: { sections: {} } };
     await api.emit("before_agent_start", promptB, context);
     assert.match(promptB.systemPromptOptions.sections.workflow_handoffs, /branch-b/);
     assert.doesNotMatch(promptB.systemPromptOptions.sections.workflow_handoffs, /branch-a/);
+    const custom = { messageType: "custom", message: { content: "Extension-triggered turn" }, systemPromptOptions: { sections: {} } };
+    await api.emit("before_agent_start", custom, context);
+    assert.match(custom.systemPromptOptions.sections.workflow_policy, /Delegation Policy/);
+    assert.doesNotMatch(custom.systemPromptOptions.sections.workflow_handoffs ?? "", /branch-b/);
     for (const mode of ["three-tier", "plain", "guided"]) {
       await workflow.writeWorkflowMode(mode);
       await api.emit("session_tree", {}, context);

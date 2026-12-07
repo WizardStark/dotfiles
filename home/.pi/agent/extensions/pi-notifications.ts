@@ -106,7 +106,9 @@ export default function piNotifications(pi: ExtensionAPI) {
   }
 
   pi.on("before_agent_start", (event, ctx) => {
-    if (ctx.mode === "tui") taskSummary = summarize(event.prompt) || "Pi task";
+    if (ctx.mode === "tui") {
+      taskSummary = (event.messageType === "custom" ? undefined : summarize(event.prompt)) || "Pi task";
+    }
   });
 
   pi.on("agent_start", (_event, ctx) => {

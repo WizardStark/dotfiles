@@ -1,11 +1,12 @@
 {
-  "lastChangelogVersion": "1.6.0",
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "shellPath": "~/.pi/agent/extensions/lib/login-zsh",
+  "lastChangelogVersion": "1.8.0",
   "theme": "catppuccin-custom",
   "defaultProvider": "github-copilot",
   "defaultModel": "gpt-6.2-sol",
   "defaultThinkingLevel": "medium",
   "hideThinkingBlock": true,
-  "showCacheMissNotices": true,
   "defaultTools": [
     "+codemode"
   ],
@@ -31,6 +32,11 @@
     "github-copilot/gpt-6.2-sol",
     "github-copilot/gpt-6-luna"
   ],
-  "enableInstallTelemetry": false,
-  "doubleEscapeAction": "tree"
+  "doubleEscapeAction": "tree",
+  "notices": {
+    "cacheMisses": true,
+    "cacheWarming": true,
+    "compactionCosts": true,
+    "reasoningDrops": true
+  }
 }

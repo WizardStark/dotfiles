@@ -107,6 +107,11 @@ test("review Git pathspecs exclude staged dotenv data and support string session
   assert.match(prompt.messages[0].content[0].text, /visible change/);
   assert.match(prompt.messages[0].content[0].text, /Review intent/);
   assert.doesNotMatch(prompt.messages[0].content[0].text, new RegExp(marker));
+  assert.deepEqual(api.usageEntries, [], "tool usage is returned, not appended");
+  await api.commands.get("review").handler("", ctx);
+  assert.equal(api.usageEntries.length, 1);
+  assert.equal(api.usageEntries[0].kind, "review");
+  assert.deepEqual(api.usageEntries[0].usage, result.usage);
   await api.emit("session_shutdown", {}, ctx);
 });
 
@@ -130,6 +135,7 @@ for (const event of ["session_tree", "session_shutdown", "session_start"]) {
     finish(assistant(1, { stopReason: "aborted" }));
     await pending;
     assert.equal(api.messages.length, 0);
+    assert.equal(api.usageEntries.length, 0);
     await api.emit("session_shutdown", {}, ctx);
   });
 }

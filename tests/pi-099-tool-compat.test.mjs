@@ -4,16 +4,15 @@ import { test } from "node:test";
 
 const extension = (name) => readFile(new URL(`../home/.pi/agent/extensions/${name}.ts`, import.meta.url), "utf8");
 
-test("rendering-only extensions do not replace execution and zsh remains the only bash owner", async () => {
+test("rendering-only extensions do not replace execution; Pi owns bash", async () => {
   const badges = await extension("tool-badges");
   assert.match(badges, /registerToolRenderer/);
   assert.doesNotMatch(badges, /create(?:Read|Edit|Write|Bash)Tool|registerTool\(/);
   assert.match(badges, /parentToolCallId/);
   assert.match(badges, /durationMs: event\.durationMs/);
-  const zsh = await extension("zsh-env");
-  assert.match(zsh, /\.\.\.base,/);
-  assert.doesNotMatch(zsh, /renderShell|renderResult|renderCall/);
-  assert.match(zsh, /return base\.execute\(toolCallId, params, signal, onUpdate, toolCtx\)/);
+  await assert.rejects(extension("zsh-env"), { code: "ENOENT" });
+  const settings = JSON.parse(await readFile(new URL("../home/.pi/agent/settings.json", import.meta.url), "utf8"));
+  assert.equal(settings.shellPath, "~/.pi/agent/extensions/lib/login-zsh");
 });
 
 test("interactive and orchestration tools are model-only, while delegation retains its execution gate", async () => {

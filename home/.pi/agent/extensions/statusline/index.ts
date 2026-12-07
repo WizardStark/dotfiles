@@ -496,7 +496,7 @@ class AnchoredEditor implements EditorComponent {
     this.base.invalidate();
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     const lines = this.base.render(width);
     const terminalRows = this.tui.terminal.rows;
     if (terminalRows <= 0) {

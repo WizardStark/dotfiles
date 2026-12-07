@@ -1,0 +1,11 @@
+#!/bin/sh
+# Pi invokes shellPath with -c and one command argument.
+if [ "$#" -ne 2 ] || [ "$1" != -c ]; then
+    printf '%s\n' 'login-zsh expects -c COMMAND' >&2
+    exit 2
+fi
+
+# Load the login environment without interactive prompt/plugins, but retain
+# the interactive zoxide cd alias for Pi's bash tool and !/!! commands.
+export OVERRIDE_ZSH_CUSTOMIZATION=1
+exec zsh -lc 'if (( $+commands[zoxide] )); then eval "$(zoxide init --cmd cd zsh)"; fi; '"$2"

@@ -8,9 +8,9 @@ import { pathToFileURL } from "node:url";
 
 const extensionsDir = resolve("home/.pi/agent/extensions");
 
-test("all custom extensions and builtin codemode load with Pi 1.1+ in headless mode", async () => {
+test("all custom extensions and builtin codemode load with Pi 1.8+ in headless mode", async () => {
   const pkg = JSON.parse(await (await import("node:fs/promises")).readFile(join(packageDir, "package.json"), "utf8"));
-  assert.ok(Number(pkg.version.split(".")[0]) > 1 || (pkg.version.startsWith("1.") && Number(pkg.version.split(".")[1]) >= 1), "requires Pi 1.1+");
+  assert.ok(Number(pkg.version.split(".")[0]) > 1 || (pkg.version.startsWith("1.") && Number(pkg.version.split(".")[1]) >= 8), "requires Pi 1.8+");
 
   const { createAgentSession, DefaultResourceLoader, SessionManager, createCodemodeExtension, SettingsManager, ModelRuntime } = await import(
     pathToFileURL(join(packageDir, "dist/index.js")).href
@@ -21,7 +21,8 @@ test("all custom extensions and builtin codemode load with Pi 1.1+ in headless m
   const agentDir = mkdtempSync(join(tmpdir(), "pi-100-extensions-"));
   let session;
   try {
-    const loader = new DefaultResourceLoader({ cwd: process.cwd(), agentDir, settingsManager: SettingsManager.inMemory(), noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, additionalExtensionPaths: paths, extensionFactories: [createCodemodeExtension()] });
+    const settingsManager = SettingsManager.inMemory({ shellPath: join(extensionsDir, "lib/login-zsh") });
+    const loader = new DefaultResourceLoader({ cwd: process.cwd(), agentDir, settingsManager, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, additionalExtensionPaths: paths, extensionFactories: [createCodemodeExtension()] });
     await loader.reload();
     const loaded = loader.getExtensions();
     assert.deepEqual(loaded.errors, []);
@@ -33,14 +34,16 @@ test("all custom extensions and builtin codemode load with Pi 1.1+ in headless m
     const faux = ai.fauxProvider({ provider: "extension-smoke", models: [{ id: "offline" }], tokensPerSecond: 100000 });
     faux.setResponses([(request) => {
       assert.match(ai.getCurrentSystemPrompt(request.messages), /Never read/);
-      return ai.fauxAssistantMessage("Offline extension smoke complete.");
-    }]);
+      return ai.fauxAssistantMessage(ai.fauxToolCall("bash", {
+        command: `print -r -- "model-zsh:$OVERRIDE_ZSH_CUSTOMIZATION:$ZSH_VERSION"`,
+      }, { id: "model-zsh" }), { stopReason: "toolUse" });
+    }, ai.fauxAssistantMessage("Offline extension smoke complete.")]);
     const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
     modelRuntime.registerNativeProvider(faux.provider);
     ({ session } = await createAgentSession({
       cwd: process.cwd(), agentDir, resourceLoader: loader, sessionManager: manager,
       modelRuntime, model: faux.getModel(),
-      settingsManager: SettingsManager.inMemory(),
+      settingsManager,
     }));
     const errors = [];
     await session.bindExtensions({ mode: "print", onError: (error) => errors.push(error) });
@@ -52,6 +55,17 @@ test("all custom extensions and builtin codemode load with Pi 1.1+ in headless m
     assert.match(systemMessage.sections.secret_file_guard, /Never read/);
     assert.match(systemMessage.sections.workflow_policy, /Workflow Policy|Delegation Policy/);
     assert.deepEqual(errors, []);
+    const shellResult = session.messages.find((message) => message.role === "toolResult" && message.toolCallId === "model-zsh");
+    assert.match(shellResult?.content[0]?.text ?? "", /model-zsh:1:\d+\./);
+    // Both ! and !! use the configured shell without an extension-owned bash tool.
+    for (const excludeFromContext of [false, true]) {
+      const result = await session.executeBash(`print -r -- "$OVERRIDE_ZSH_CUSTOMIZATION" "$ZSH_VERSION"`, undefined, { excludeFromContext });
+      assert.equal(result.exitCode, 0);
+      assert.match(result.output, /^1 \d+\./);
+    }
+    const pending = session.executeBash("sleep 30");
+    session.abortBash();
+    assert.equal((await pending).cancelled, true);
     // Pi's own session totals must account for native tool-result usage.
     const usage = { input: 10, output: 5, cacheRead: 2, cacheWrite: 3, totalTokens: 20,
       cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03 } };

@@ -1,3 +1,4 @@
+import { commandUsage } from "./lib/command-usage.ts";
 import { createSessionWork, isCancelledWork } from "./lib/session-work.ts";
 import type { AssistantMessage, Message, UserMessage } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionCommandContext, type Theme } from "@earendil-works/pi-coding-agent";
@@ -139,6 +140,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       const work = sessionWork.start(ctx.signal);
+      const recordUsage = commandUsage(pi, "btw", work);
       let close: (() => void) | undefined;
       try {
         await ctx.waitForIdle();
@@ -185,6 +187,7 @@ export default function (pi: ExtensionAPI) {
             await visible;
             return;
           }
+          recordUsage(response, controller.signal);
           if (response.stopReason === "error") {
             overlay.setError(response.errorMessage ?? "The side question failed.");
           } else {

@@ -1,3 +1,30 @@
+import {
+  buildSingleDelegationProgressText,
+  buildSubagentActivityLine,
+  createDelegationActivityRecorder,
+  extractSubagentResultText,
+  formatDelegationStatus,
+  isTerminalDelegationPhase,
+  summarizeSubagentArgs,
+  type ActiveDelegation,
+  type DelegationToolEvent,
+  type SubagentProgress,
+} from "./lib/supervisor-activity.ts";
+import {
+  createSubagentActivityPanel,
+  SUBAGENT_ACTIVITY_COMMAND,
+  SUBAGENT_ACTIVITY_SHORTCUT,
+} from "./lib/supervisor-activity-panel.ts";
+import {
+  type WorkingTreeSnapshot,
+  normalizePath,
+  getUserEditReminder,
+  snapshotWorkingTree,
+  diffSnapshots,
+  extractDiffRanges,
+  workingTreeSignature,
+} from "./lib/supervisor-worktree.ts";
+import { execCapture } from "./lib/process.ts";
 import { isSecretPath } from "./lib/secret-paths.ts";
 import { resolveSubagentAuth, type SubagentAuth } from "./lib/subagent-auth.ts";
 import { createSessionWork, StaleSessionWorkError } from "./lib/session-work.ts";
@@ -19,24 +46,16 @@ import type {
   ExtensionContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { StringEnum } from "@earendil-works/pi-ai";
 import {
-  AssistantMessageComponent,
   convertToLlm,
-  getMarkdownTheme,
   serializeConversation,
 } from "@earendil-works/pi-coding-agent";
-import {
-  matchesKey,
-  truncateToWidth,
-  visibleWidth,
-  wrapTextWithAnsi,
-} from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
-import { spawn } from "node:child_process";
+import { StringEnum as piStringEnum } from "@earendil-works/pi-ai";
+
 import { existsSync } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
-import { basename, join, relative, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import {
   textFromMessage,
@@ -79,37 +98,6 @@ interface SupervisorWorkerState {
   autoMode?: "conservative" | "off";
   workflowMode?: WorkflowMode;
 }
-
-interface DelegationToolEvent {
-  kind: "start" | "end";
-  toolName: string;
-  summary?: string;
-  result?: string;
-  isError?: boolean;
-  toolCallId?: string;
-}
-
-interface ActiveDelegation {
-  id: string;
-  title: string;
-  workerModel: string;
-  phase: string;
-  role: "worker" | "scout" | "advisor";
-  startedAt?: number;
-  turns?: number;
-  assistantTurns?: Map<number, AssistantMessage>;
-  currentTool?: string;
-  detailText?: string;
-  recentActivity?: string[];
-  recentToolEvents?: DelegationToolEvent[];
-}
-
-type SubagentProgress = {
-  turns?: number;
-  currentTool?: string;
-  lastActivityLine?: string;
-  toolEvent?: DelegationToolEvent;
-};
 
 interface TurnDelegationState {
   prompt: string;
@@ -288,11 +276,8 @@ const HANDOFF_RELEVANCE_STOP_WORDS = new Set([
   "with",
   "would",
 ]);
-const SUBAGENT_ACTIVITY_COMMAND = "subagents";
-const SUBAGENT_ACTIVITY_SHORTCUT = "ctrl+alt+o";
-const MAX_SUBAGENT_DETAIL_LINES = 6;
-const MAX_SUBAGENT_DETAIL_CHARS = 1_200;
-const MAX_SUBAGENT_ACTIVITY_LINES = 8;
+
+
 const MAX_RECENT_ADVISOR_ACTIVITIES = 4;
 const MAX_RECENT_DELEGATION_TASKS = 8;
 const IMPLEMENTATION_PROMPT_PATTERNS: RegExp[] = [
@@ -328,14 +313,19 @@ const LAZY_DELEGATION_TOOL_NAMES = [
   "review_changes",
 ] as const;
 
+// Retain Pi’s string-enum schema while preserving literal inference in TypeBox.
+function StringEnum<const T extends readonly string[]>(values: T, options: { description: string }) {
+  return Type.Unsafe<T[number]>(piStringEnum(values, options));
+}
+
 function isDelegationToolName(name: string): boolean {
   return name === "load_delegation_tools" ||
     (LAZY_DELEGATION_TOOL_NAMES as readonly string[]).includes(name);
 }
 
 const DelegationLoaderParams = Type.Object({
-  capability: StringEnum(
-    ["scout", "worker", "parallel-scouts", "parallel-workers", "review"],
+  capability: Type.Union(
+    [Type.Literal("scout"), Type.Literal("worker"), Type.Literal("parallel-scouts"), Type.Literal("parallel-workers"), Type.Literal("review")],
     {
       description:
         "Delegation capability to load for the current task.",
@@ -887,348 +877,12 @@ function sanitizeScoutTools(tools: string[] | undefined): string[] {
   return sanitized.length > 0 ? [...new Set(sanitized)] : DEFAULT_SCOUT_TOOLS;
 }
 
-type ExecResult = {
-  stdout: string;
-  stderr: string;
-  code: number | null;
-  timedOut: boolean;
-};
-
-type WorkingTreeSnapshot = {
-  root: string;
-  files: Map<string, string>;
-};
-
-async function execCapture(
-  command: string,
-  args: string[],
-  cwd: string,
-  timeout = 30_000,
-  signal?: AbortSignal,
-): Promise<ExecResult> {
-  signal?.throwIfAborted();
-  return await new Promise<ExecResult>((resolvePromise) => {
-    const proc = spawn(command, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "";
-    let settled = false, timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const terminate = () => {
-      if (settled) return;
-      proc.kill("SIGTERM");
-      killTimer ??= setTimeout(() => proc.kill("SIGKILL"), 5000);
-    };
-    const finish = (code: number | null) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      signal?.removeEventListener("abort", terminate);
-      resolvePromise({ stdout, stderr, code, timedOut });
-    };
-    if (timeout > 0) timer = setTimeout(() => { timedOut = true; terminate(); }, timeout);
-    proc.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
-    proc.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
-    proc.on("close", finish);
-    proc.on("error", (error) => { stderr += `${error.message}\\n`; finish(1); });
-    if (signal?.aborted) terminate();
-    else signal?.addEventListener("abort", terminate, { once: true });
-  });
-}
-
-function normalizePath(value: string): string {
-  return value
-    .replace(/\\/g, "/")
-    .replace(/^\.\//, "")
-    .replace(/\/+$|^\//g, "")
-    .trim();
-}
-
 function normalizeComparablePath(value: string): string {
   return resolve(value).replace(/\\/g, "/").replace(/\/+$/, "");
 }
 
 function resolvedPathsOverlap(a: string, b: string): boolean {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-}
-
-async function getGitRepoRoot(
-  cwd: string,
-  signal?: AbortSignal,
-): Promise<string | undefined> {
-  const result = await execCapture(
-    "git",
-    ["rev-parse", "--show-toplevel"],
-    cwd,
-    5000,
-    signal,
-  );
-  if (result.code !== 0) return undefined;
-  const root = result.stdout.trim();
-  return root || undefined;
-}
-
-async function listGitFiles(
-  root: string,
-  signal?: AbortSignal,
-): Promise<string[] | undefined> {
-  const result = await execCapture(
-    "git",
-    ["ls-files", "-co", "--exclude-standard"],
-    root,
-    20_000,
-    signal,
-  );
-  if (result.code !== 0) return undefined;
-  return result.stdout
-    .split("\n")
-    .map((line) => normalizePath(line))
-    .filter(Boolean);
-}
-
-async function listFilesRecursive(
-  root: string,
-  current = root,
-): Promise<string[]> {
-  const entries = await readdir(current, { withFileTypes: true });
-  const files: string[] = [];
-  for (const entry of entries) {
-    if (entry.name === ".git" || entry.name === "node_modules") continue;
-    const absolutePath = join(current, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...(await listFilesRecursive(root, absolutePath)));
-      continue;
-    }
-    if (!entry.isFile()) continue;
-    const relativePath = normalizePath(relative(root, absolutePath));
-    if (!relativePath) continue;
-    files.push(relativePath);
-  }
-  return files.sort();
-}
-
-async function hashFile(filePath: string): Promise<string> {
-  if (await isSecretPath(filePath)) return getSecretFileState(filePath);
-  const content = await readFile(filePath);
-  return createHash("sha1").update(content).digest("hex");
-}
-
-function getSecretIndexState(indexEntry: string | undefined): string {
-  if (!indexEntry) return "index:absent";
-  const [mode, , stage] = indexEntry.split(" ");
-  return `index:present:mode:${mode || "unknown"}:stage:${stage || "unknown"}`;
-}
-
-async function getSecretFileState(absolutePath: string): Promise<string> {
-  try {
-    const file = await stat(absolutePath);
-    return `secret:present:size:${file.size}:mtime:${file.mtimeMs}:ctime:${file.ctimeMs}`;
-  } catch {
-    return "secret:absent";
-  }
-}
-
-type GitDirtyEntry = {
-  path: string;
-  status: string;
-  marker?: string;
-};
-
-async function getGitDirtyEntries(
-  root: string,
-  signal?: AbortSignal,
-): Promise<GitDirtyEntry[] | undefined> {
-  const result = await execCapture(
-    "git",
-    ["status", "--porcelain=v1", "-z", "-uall"],
-    root,
-    10_000,
-    signal,
-  );
-  if (result.code !== 0) return undefined;
-
-  const tokens = result.stdout.split("\0").filter(Boolean);
-  const entries: GitDirtyEntry[] = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (token.length < 4) continue;
-    const status = token.slice(0, 2);
-    const firstPath = normalizePath(token.slice(3));
-    if (!firstPath) continue;
-
-    const renamedOrCopied = /[RC]/.test(status);
-    if (renamedOrCopied) {
-      const secondPath = normalizePath(tokens[index + 1] ?? "");
-      if (secondPath) {
-        entries.push({
-          path: secondPath,
-          status,
-          marker: `rename-old:${status}:${firstPath}`,
-        });
-        index += 1;
-      }
-      entries.push({
-        path: firstPath,
-        status,
-        marker: `rename-new:${status}:${secondPath || "(unknown)"}`,
-      });
-      continue;
-    }
-
-    entries.push({
-      path: firstPath,
-      status,
-    });
-  }
-
-  return entries;
-}
-
-async function getGitIndexEntries(
-  root: string,
-  signal?: AbortSignal,
-): Promise<Map<string, string> | undefined> {
-  const result = await execCapture(
-    "git",
-    ["ls-files", "-s", "-z"],
-    root,
-    10_000,
-    signal,
-  );
-  if (result.code !== 0) return undefined;
-
-  const entries = new Map<string, string>();
-  for (const token of result.stdout.split("\0")) {
-    const tab = token.indexOf("\t");
-    if (tab < 0) continue;
-    const path = normalizePath(token.slice(tab + 1));
-    if (!path) continue;
-    entries.set(path, token.slice(0, tab));
-  }
-  return entries;
-}
-
-async function getUserEditReminder(ctx: ExtensionContext): Promise<string> {
-  try {
-    const messages = ctx.sessionManager.buildSessionProjection().messages;
-    const timestamp = messages
-      .filter((message) => message.role === "assistant")
-      .map((message) => message.timestamp)
-      .filter((value): value is number => typeof value === "number")
-      .at(-1);
-    if (timestamp === undefined) return "";
-
-    const root = await getGitRepoRoot(ctx.cwd);
-    if (!root) return "";
-    const entries = await getGitDirtyEntries(root);
-    if (!entries) return "";
-    const qualifyingPaths: string[] = [];
-    for (const entry of entries) {
-      const path = normalizePath(entry.path);
-      if (!path || qualifyingPaths.includes(path)) continue;
-      try {
-        const file = await stat(resolve(root, path));
-        if (file.isFile() && file.mtimeMs > timestamp)
-          qualifyingPaths.push(path);
-      } catch {}
-    }
-    if (qualifyingPaths.length === 0) return "";
-    const paths = qualifyingPaths.slice(0, 8);
-    const additionalCount = qualifyingPaths.length - paths.length;
-    const additional =
-      additionalCount > 0
-        ? `; ${additionalCount} additional qualifying file${additionalCount === 1 ? "" : "s"} are included in this instruction`
-        : "";
-    return `\n\n## User Edits\n\n- These may be intentional user edits. Before editing any detected file, state the modification you intend to make and ask the user whether they want it applied; use ask_user_question where available. Do not edit a detected file until the user confirms${additional}: ${paths.join(", ")}`;
-  } catch {
-    return "";
-  }
-}
-
-async function snapshotWorkingTree(
-  cwd: string,
-  signal?: AbortSignal,
-): Promise<WorkingTreeSnapshot> {
-  const repoRoot = await getGitRepoRoot(cwd, signal);
-  const root = repoRoot ?? cwd;
-  const dirtyEntries = repoRoot
-    ? await getGitDirtyEntries(root, signal)
-    : undefined;
-  const indexEntries = repoRoot
-    ? await getGitIndexEntries(root, signal)
-    : undefined;
-  const files = new Map<string, string>();
-
-  if (dirtyEntries) {
-    for (const entry of dirtyEntries) {
-      if (!entry.path) continue;
-      const relativePath = entry.path;
-      if (await isSecretPath(relativePath, root)) {
-        const indexState = indexEntries
-          ? getSecretIndexState(indexEntries.get(relativePath))
-          : "index:unknown";
-        files.set(
-          relativePath,
-          `${entry.marker ?? entry.status}:${indexState}:${await getSecretFileState(resolve(root, relativePath))}`,
-        );
-        continue;
-      }
-
-      const indexState = indexEntries
-        ? (indexEntries.get(relativePath) ?? "index:absent")
-        : "index:unknown";
-      const absolutePath = resolve(root, relativePath);
-      try {
-        files.set(
-          relativePath,
-          `${entry.marker ?? entry.status}:${indexState}:${await hashFile(absolutePath)}`,
-        );
-      } catch {
-        files.set(
-          relativePath,
-          `${entry.marker ?? (entry.status.includes("D") ? `deleted:${entry.status}` : `missing:${entry.status}`)}:${indexState}`,
-        );
-      }
-    }
-    return { root, files };
-  }
-
-  const relativeFiles = repoRoot
-    ? ((await listGitFiles(repoRoot, signal)) ??
-      (await listFilesRecursive(root)))
-    : await listFilesRecursive(root);
-
-  for (const relativePath of relativeFiles) {
-    const absolutePath = resolve(root, relativePath);
-    try {
-      if (await isSecretPath(relativePath, root)) {
-        files.set(
-          relativePath,
-          `secret:clean:${await getSecretFileState(absolutePath)}`,
-        );
-        continue;
-      }
-      files.set(relativePath, await hashFile(absolutePath));
-    } catch {
-      files.set(relativePath, "missing");
-    }
-  }
-
-  return { root, files };
-}
-
-function diffSnapshots(
-  before: WorkingTreeSnapshot,
-  after: WorkingTreeSnapshot,
-): string[] {
-  const touched = new Set<string>();
-  const allFiles = new Set([...before.files.keys(), ...after.files.keys()]);
-  for (const file of allFiles) {
-    if (before.files.get(file) !== after.files.get(file)) {
-      touched.add(file);
-    }
-  }
-  return [...touched].sort();
 }
 
 function pathMatchesRule(filePath: string, rule: string): boolean {
@@ -1926,87 +1580,6 @@ function getLatestActiveToolName(
     : undefined;
 }
 
-function compactSubagentLine(text: string, maxChars = 120): string {
-  const normalized = text.replace(/\s+/g, " ").trim();
-  if (normalized.length <= maxChars) return normalized;
-  return `${normalized.slice(0, Math.max(1, maxChars - 1))}…`;
-}
-
-function summarizeSubagentArgs(
-  toolName: string,
-  args: Record<string, unknown> | undefined,
-): string | undefined {
-  if (!args) return undefined;
-  if (typeof args.command === "string") {
-    return compactSubagentLine(args.command, toolName === "bash" ? 96 : 84);
-  }
-  if (typeof args.path === "string") {
-    return compactSubagentLine(args.path, 84);
-  }
-  if (typeof args.url === "string") {
-    return compactSubagentLine(args.url, 84);
-  }
-  if (typeof args.source === "string") {
-    return compactSubagentLine(args.source, 84);
-  }
-  if (Array.isArray(args.commands)) {
-    return `${args.commands.length} commands`;
-  }
-  if (Array.isArray(args.queries)) {
-    return `${args.queries.length} queries`;
-  }
-  return undefined;
-}
-
-function extractSubagentResultText(result: unknown): string | undefined {
-  if (!result || typeof result !== "object") return undefined;
-  const record = result as Record<string, unknown>;
-  if (typeof record.error === "string") {
-    return record.error;
-  }
-  if (Array.isArray(record.content)) {
-    for (const part of record.content) {
-      if (
-        part &&
-        typeof part === "object" &&
-        (part as Record<string, unknown>).type === "text" &&
-        typeof (part as Record<string, unknown>).text === "string"
-      ) {
-        return (part as Record<string, unknown>).text as string;
-      }
-    }
-  }
-  return undefined;
-}
-
-function buildSubagentActivityLine(
-  phase: "start" | "end",
-  toolName: string,
-  args: Record<string, unknown> | undefined,
-  result?: unknown,
-  isError?: boolean,
-): string {
-  if (phase === "start") {
-    const detail = summarizeSubagentArgs(toolName, args);
-    return compactSubagentLine(
-      detail ? `→ ${toolName} ${detail}` : `→ ${toolName}`,
-    );
-  }
-
-  const detail = compactSubagentLine(
-    extractSubagentResultText(result) ?? "",
-    96,
-  );
-  if (isError) {
-    return compactSubagentLine(
-      detail ? `✗ ${toolName} ${detail}` : `✗ ${toolName}`,
-    );
-  }
-  return compactSubagentLine(
-    detail ? `✓ ${toolName} ${detail}` : `✓ ${toolName}`,
-  );
-}
-
 async function runWorkerSubagent(
   cwd: string,
   prompt: string,
@@ -2244,46 +1817,6 @@ async function runWorkerSubagent(
     );
     throw error;
   }
-}
-
-function extractDiffRanges(
-  diff: string,
-): Array<{ startLine: number; endLine: number }> {
-  const ranges: Array<{ startLine: number; endLine: number }> = [];
-  let currentStart: number | undefined;
-  let currentEnd: number | undefined;
-  let sawChange = false;
-
-  const flush = () => {
-    if (sawChange && currentStart !== undefined && currentEnd !== undefined) {
-      ranges.push({ startLine: currentStart, endLine: currentEnd });
-    }
-    currentStart = undefined;
-    currentEnd = undefined;
-    sawChange = false;
-  };
-
-  for (const rawLine of diff.split("\n")) {
-    if (rawLine.includes("...")) {
-      flush();
-      continue;
-    }
-    const match = rawLine.match(/^([ +\-])\s*(\d+)(?:\s|$)/);
-    if (!match) continue;
-    if (match[1] !== "+" && match[1] !== "-") continue;
-    const lineNumber = Number(match[2]);
-    if (!Number.isFinite(lineNumber)) continue;
-    currentStart =
-      currentStart === undefined
-        ? lineNumber
-        : Math.min(currentStart, lineNumber);
-    currentEnd =
-      currentEnd === undefined ? lineNumber : Math.max(currentEnd, lineNumber);
-    sawChange = true;
-  }
-
-  flush();
-  return ranges;
 }
 
 async function readFileLineCount(
@@ -2926,17 +2459,6 @@ async function buildRecentHandoffPrompt(
     ].join("\n"),
     MAX_HANDOFF_PROMPT_CHARS,
   );
-}
-
-function workingTreeSignature(snapshot: WorkingTreeSnapshot): string {
-  const hash = createHash("sha1");
-  hash.update(`${snapshot.root}\n`);
-  for (const [file, digest] of [...snapshot.files.entries()].sort(
-    ([left], [right]) => left.localeCompare(right),
-  )) {
-    hash.update(`${file}:${digest}\n`);
-  }
-  return hash.digest("hex");
 }
 
 function userExplicitlyAskedForReview(prompt: string): boolean {
@@ -4119,405 +3641,16 @@ export default function supervisorWorkerExtension(pi: ExtensionAPI) {
       }
     }
 
-    function formatDelegationStatus(
-      item: Pick<ActiveDelegation, "phase" | "turns" | "currentTool">,
-    ): string {
-      return [
-        item.phase,
-        item.turns !== undefined && item.turns > 0 ? `${item.turns} turns` : "",
-        item.currentTool ?? "",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-    }
-
-    function isTerminalDelegationPhase(phase: string): boolean {
-      return ["completed", "blocked", "escalated"].includes(phase);
-    }
-
-    function normalizeDelegationPanelLine(line: string): string {
-      return line.replace(/\s+/g, " ").trim().toLocaleLowerCase();
-    }
-
-    function buildSingleDelegationProgressText(
-      item: ActiveDelegation,
-      detailText?: string,
-    ): string | undefined {
-      const header = formatDelegationStatus(item) || item.phase;
-      const detail = detailText?.trim();
-      if (!detail) return header;
-      if (
-        /^(working|running|in progress)(?:\s*(?:\.\.\.|…))?$/i.test(
-          detail.replace(/\s+/g, " "),
-        )
-      ) {
-        return header;
-      }
-      return `${header}\n${detail}`;
-    }
-
-    const subagentPanelRefreshers = new Set<() => void>();
-    let subagentPanelOpen = false;
-
-    function refreshSubagentPanels() {
-      for (const refresh of subagentPanelRefreshers) {
-        refresh();
-      }
-    }
-
-    function sanitizeDelegationDetail(
-      detailText: string | undefined,
-    ): string | undefined {
-      const trimmed = detailText?.trim();
-      if (!trimmed) return undefined;
-      return trimmed.length > MAX_SUBAGENT_DETAIL_CHARS
-        ? trimmed.slice(trimmed.length - MAX_SUBAGENT_DETAIL_CHARS)
-        : trimmed;
-    }
-
-    function recordDelegationDetail(
-      delegationKey: string,
-      detailText: string | undefined,
-    ): ActiveDelegation | undefined {
-      const active = activeDelegations.get(delegationKey);
-      if (!active) return undefined;
-      const next = sanitizeDelegationDetail(detailText);
-      if (active.detailText === next) {
-        return active;
-      }
-      active.detailText = next;
-      refreshSubagentPanels();
-      return active;
-    }
-
-    function recordDelegationActivity(
-      delegationKey: string,
-      progress: SubagentProgress,
-    ): ActiveDelegation | undefined {
-      if (progress.toolEvent) recordDelegationToolEvent(delegationKey, progress.toolEvent);
-      const active = activeDelegations.get(delegationKey);
-      if (!active) return undefined;
-      const next = progress.lastActivityLine?.trim();
-      if (!next) return active;
-      const recent = [...(active.recentActivity ?? [])];
-      recent.push(next);
-      active.recentActivity = recent.slice(-MAX_SUBAGENT_ACTIVITY_LINES);
-      refreshSubagentPanels();
-      return active;
-    }
-
-    function recordDelegationToolEvent(
-      delegationKey: string,
-      event: DelegationToolEvent,
-    ): ActiveDelegation | undefined {
-      const active = activeDelegations.get(delegationKey);
-      if (!active) return undefined;
-      const recent = [...(active.recentToolEvents ?? [])];
-      recent.push(event);
-      active.recentToolEvents = recent.slice(-MAX_SUBAGENT_ACTIVITY_LINES);
-      refreshSubagentPanels();
-      return active;
-    }
-
-    function buildDetailPreviewLines(
-      item: ActiveDelegation,
-      width: number,
-      seenLines: Set<string>,
-    ): string[] {
-      const text = item.detailText?.trim();
-      if (!text) return [];
-      const sourceLines = text
-        .split(/\r?\n/g)
-        .map((line) => line.trim())
-        .filter((line) => {
-          const normalized = normalizeDelegationPanelLine(line);
-          if (!normalized || seenLines.has(normalized)) return false;
-          seenLines.add(normalized);
-          return true;
-        })
-        .slice(-MAX_SUBAGENT_DETAIL_LINES);
-      return sourceLines
-        .flatMap((line) => wrapTextWithAnsi(line, Math.max(12, width)))
-        .slice(-MAX_SUBAGENT_DETAIL_LINES);
-    }
-
-    function buildRecentActivityLines(
-      item: ActiveDelegation,
-      width: number,
-      seenLines: Set<string>,
-    ): string[] {
-      return (item.recentActivity ?? [])
-        .slice(-MAX_SUBAGENT_ACTIVITY_LINES)
-        .filter((line) => {
-          const normalized = normalizeDelegationPanelLine(line);
-          if (!normalized || seenLines.has(normalized)) return false;
-          seenLines.add(normalized);
-          return true;
-        })
-        .flatMap((line) => wrapTextWithAnsi(line, Math.max(12, width)));
-    }
-
-    function buildRecentToolEventLines(
-      item: ActiveDelegation,
-      width: number,
-      seenLines: Set<string>,
-    ): string[] {
-      return (item.recentToolEvents ?? [])
-        .slice(-MAX_SUBAGENT_ACTIVITY_LINES)
-        .flatMap((event) => {
-          const prefix =
-            event.kind === "end" ? (event.isError ? "✗" : "✓") : "→";
-          const body = event.result
-            ? `${event.toolName} ${event.summary} ${event.result}`
-            : `${event.toolName} ${event.summary}`;
-          const line = `${prefix} ${body}`.trim();
-          const activityLine =
-            event.kind === "end"
-              ? buildSubagentActivityLine(
-                  "end",
-                  event.toolName,
-                  undefined,
-                  event.result,
-                  event.isError,
-                )
-              : line;
-          const normalizedLines = [line, activityLine]
-            .map(normalizeDelegationPanelLine)
-            .filter(Boolean);
-          if (
-            normalizedLines.length === 0 ||
-            normalizedLines.some((normalized) => seenLines.has(normalized))
-          ) {
-            return [];
-          }
-          normalizedLines.forEach((normalized) => seenLines.add(normalized));
-          return wrapTextWithAnsi(line, Math.max(12, width));
-        });
-    }
-
-    function padPanelLine(text: string, width: number): string {
-      return text + " ".repeat(Math.max(0, width - visibleWidth(text)));
-    }
-
-    function renderSubagentActivityPanel(
-      width: number,
-      theme: ExtensionContext["ui"]["theme"],
-      items: ActiveDelegation[],
-      selectedIndex: number,
-      expanded: boolean,
-      hideThinkingBlocks: boolean,
-    ): string[] {
-      const innerWidth = Math.max(24, width - 2);
-      const row = (content = "") => {
-        const fitted = truncateToWidth(content, innerWidth, "");
-        return `${theme.fg("border", "│")}${padPanelLine(fitted, innerWidth)}${theme.fg("border", "│")}`;
-      };
-      const lines = [
-        theme.fg("border", `╭${"─".repeat(innerWidth)}╮`),
-        row(` ${theme.fg("accent", theme.bold("Subagent Activity"))}`),
-        row(
-          ` ${theme.fg("dim", `${items.length} runs • ↑/↓ select • Enter expand • thinking toggle • ${SUBAGENT_ACTIVITY_SHORTCUT} or Esc closes`)}`,
-        ),
-        row(),
-      ];
-
-      if (items.length === 0) {
-        lines.push(row(` ${theme.fg("dim", "No active subagents.")}`));
-      } else {
-        const selected =
-          items[Math.min(selectedIndex, items.length - 1)] ?? items[0];
-        items.forEach((item, index) => {
-          const isSelected = item === selected;
-          const status = formatDelegationStatus(item) || item.phase;
-          const marker = isSelected
-            ? theme.fg("accent", "▸")
-            : theme.fg("dim", "•");
-          lines.push(
-            row(
-              ` ${marker} ${theme.fg(isSelected ? "accent" : "text", theme.bold(`${item.role.toUpperCase()} · ${item.workerModel}`))}`,
-            ),
-          );
-          for (const wrapped of wrapTextWithAnsi(
-            item.title,
-            Math.max(12, innerWidth - 4),
-          )) {
-            lines.push(
-              row(`   ${theme.fg(isSelected ? "text" : "dim", wrapped)}`),
-            );
-          }
-          lines.push(
-            row(
-              `   ${theme.fg("muted", status)}${isSelected ? theme.fg("accent", expanded ? "  [expanded]" : "  [focused]") : ""}`,
-            ),
-          );
-          if (isSelected && expanded) {
-            const seenOutputLines = new Set<string>([
-              normalizeDelegationPanelLine(status),
-              normalizeDelegationPanelLine(item.phase),
-              normalizeDelegationPanelLine(item.currentTool ?? ""),
-            ]);
-            const toolLines = buildRecentToolEventLines(
-              item,
-              innerWidth - 4,
-              seenOutputLines,
-            );
-            const activityLines = buildRecentActivityLines(
-              item,
-              innerWidth - 4,
-              seenOutputLines,
-            );
-            const detailLines = buildDetailPreviewLines(
-              item,
-              innerWidth - 4,
-              seenOutputLines,
-            );
-            if (toolLines.length > 0) {
-              lines.push(row(`   ${theme.fg("dim", "Recent tool calls:")}`));
-              for (const toolLine of toolLines)
-                lines.push(row(`   ${theme.fg("dim", toolLine)}`));
-            }
-            if (activityLines.length > 0) {
-              lines.push(row(`   ${theme.fg("dim", "Recent activity:")}`));
-              for (const activityLine of activityLines)
-                lines.push(row(`   ${theme.fg("dim", activityLine)}`));
-            }
-            if (detailLines.length > 0) {
-              lines.push(row(`   ${theme.fg("dim", "Latest output:")}`));
-              for (const detailLine of detailLines)
-                lines.push(row(`   ${theme.fg("dim", detailLine)}`));
-            }
-            if ((item.assistantTurns?.size ?? 0) > 0) {
-              lines.push(row(`   ${theme.fg("dim", "Transcript:")}`));
-              const transcriptTurns = [...(item.assistantTurns ?? new Map<number, AssistantMessage>())]
-                .sort(([left], [right]) => left - right);
-              for (const [, message] of transcriptTurns) {
-                const transcript = new AssistantMessageComponent(
-                  message,
-                  hideThinkingBlocks,
-                  getMarkdownTheme(),
-                );
-                for (const transcriptLine of transcript.render(Math.max(12, innerWidth - 4))) {
-                  lines.push(row(`   ${truncateToWidth(transcriptLine, Math.max(12, innerWidth - 4), "")}`));
-                }
-              }
-            }
-            if (!isTerminalDelegationPhase(item.phase)) {
-              lines.push(row(`   ${theme.fg("accent", "Working…")}`));
-            }
-          }
-          if (index < items.length - 1) lines.push(row());
-        });
-      }
-
-      lines.push(row());
-      lines.push(
-        row(
-          ` ${theme.fg("dim", `Tip: run /${SUBAGENT_ACTIVITY_COMMAND} or press ${SUBAGENT_ACTIVITY_SHORTCUT}`)}`,
-        ),
-      );
-      lines.push(theme.fg("border", `╰${"─".repeat(innerWidth)}╯`));
-      return lines;
-    }
-
-    async function showSubagentActivityPanel(ctx: ExtensionContext) {
-      if (!ctx.hasUI || ctx.mode !== "tui") {
-        ctx.ui.notify(
-          "Subagent activity panel is only available in TUI mode.",
-          "warning",
-        );
-        return;
-      }
-      if (subagentPanelOpen) {
-        ctx.ui.notify("Subagent activity panel is already open.", "info");
-        return;
-      }
-
-      subagentPanelOpen = true;
-      try {
-        await ctx.ui.custom<void>(
-          (tui, theme, keybindings, done) => {
-            const refresh = () => tui.requestRender();
-            subagentPanelRefreshers.add(refresh);
-            let selectedIndex = 0;
-            let expanded = true;
-            let hideThinkingBlocks = true;
-            const clampSelection = () => {
-              const count = activeDelegations.size;
-              selectedIndex =
-                count === 0
-                  ? 0
-                  : Math.max(0, Math.min(selectedIndex, count - 1));
-            };
-            return {
-              render: (panelWidth: number) => {
-                const items = [...activeDelegations.values()];
-                clampSelection();
-                return renderSubagentActivityPanel(
-                  panelWidth,
-                  theme,
-                  items,
-                  selectedIndex,
-                  expanded,
-                  hideThinkingBlocks,
-                );
-              },
-              handleInput: (data: string) => {
-                if (
-                  matchesKey(data, "escape") ||
-                  matchesKey(data, SUBAGENT_ACTIVITY_SHORTCUT)
-                ) {
-                  done(undefined);
-                  return;
-                }
-                if (matchesKey(data, "up") || matchesKey(data, "k")) {
-                  selectedIndex -= 1;
-                  tui.requestRender();
-                  return;
-                }
-                if (matchesKey(data, "down") || matchesKey(data, "j")) {
-                  selectedIndex += 1;
-                  tui.requestRender();
-                  return;
-                }
-                if (keybindings.matches(data, "app.thinking.toggle")) {
-                  hideThinkingBlocks = !hideThinkingBlocks;
-                  tui.requestRender();
-                  return;
-                }
-                if (matchesKey(data, "enter") || matchesKey(data, "space")) {
-                  expanded = !expanded;
-                  tui.requestRender();
-                }
-              },
-              invalidate: () => {},
-              dispose: () => {
-                subagentPanelRefreshers.delete(refresh);
-              },
-            };
-          },
-          {
-            overlay: true,
-            overlayOptions: {
-              anchor: "right-center",
-              width: "48%",
-              minWidth: 56,
-              maxHeight: "84%",
-              margin: 1,
-              visible: (termWidth) => termWidth >= 80,
-            },
-          },
-        );
-      } finally {
-        subagentPanelOpen = false;
-      }
-    }
+    const activityPanel = createSubagentActivityPanel(() => [...activeDelegations.values()]);
+    const { recordDelegationDetail, recordDelegationActivity } =
+      createDelegationActivityRecorder(activeDelegations, activityPanel.refresh);
 
     function updateDelegationWidget(ctx: ExtensionContext) {
       delegationTaskWidget.setUICtx(ctx.ui);
       const items = buildDelegationTaskItems();
       delegationTaskWidget.update(items);
 
-      refreshSubagentPanels();
+      activityPanel.refresh();
     }
 
     function patchActiveDelegation(
@@ -4693,7 +3826,7 @@ export default function supervisorWorkerExtension(pi: ExtensionAPI) {
       recentDelegationTasks = [];
       pendingReviewKeys.clear();
       activeDelegations.clear();
-      refreshSubagentPanels();
+      activityPanel.refresh();
       delegationTaskWidget.clear();
       delegationTaskWidget.setUICtx(ctx.ui);
       const saved = readSavedState(ctx) ?? {};
@@ -4730,8 +3863,7 @@ export default function supervisorWorkerExtension(pi: ExtensionAPI) {
       recentDelegationTasks = [];
       pendingReviewKeys.clear();
       activeDelegations.clear();
-      subagentPanelRefreshers.clear();
-      subagentPanelOpen = false;
+      activityPanel.reset();
       delegationTaskWidget.clear();
       ctx.ui.setStatus("worker", undefined);
       ctx.ui.setStatus("worker-auto", undefined);
@@ -4745,14 +3877,14 @@ export default function supervisorWorkerExtension(pi: ExtensionAPI) {
     pi.registerCommand(SUBAGENT_ACTIVITY_COMMAND, {
       description: "Show live subagent activity in a floating panel",
       handler: async (_args, ctx) => {
-        await showSubagentActivityPanel(ctx);
+        await activityPanel.show(ctx);
       },
     });
 
     pi.registerShortcut(SUBAGENT_ACTIVITY_SHORTCUT, {
       description: "Show live subagent activity",
       handler: async (ctx) => {
-        await showSubagentActivityPanel(ctx);
+        await activityPanel.show(ctx);
       },
     });
 
@@ -4799,12 +3931,13 @@ export default function supervisorWorkerExtension(pi: ExtensionAPI) {
         turnDelegationState = undefined;
         return;
       }
+      const prompt = event.messageType === "custom" ? undefined : event.prompt;
       const shouldEnforcePlanSplit =
         workflowMode === "three-tier" &&
         autoMode === "conservative" &&
-        isLikelyImplementationPrompt(event.prompt);
+        prompt !== undefined && isLikelyImplementationPrompt(prompt);
       turnDelegationState = {
-        prompt: event.prompt,
+        prompt: prompt ?? "",
         enforcePlanSplit: shouldEnforcePlanSplit,
         completedWorkerDelegations: 0,
         completedScoutDelegations: 0,
@@ -4857,7 +3990,7 @@ export default function supervisorWorkerExtension(pi: ExtensionAPI) {
 - Keep architecture, ambiguous debugging, security-sensitive decisions, migrations, and cross-cutting integration on the supervisor.
 - Give delegated work narrow scope, file boundaries, validation, and escalation triggers; prefer one final review after clean handoffs.`;
 
-      const recentHandoffs = await buildRecentHandoffPrompt(ctx, event.prompt);
+      const recentHandoffs = prompt === undefined ? "" : await buildRecentHandoffPrompt(ctx, prompt);
       const userEditReminder = await getUserEditReminder(ctx);
 
       // Structured sections let Pi record only the changed workflow policy and
@@ -6130,8 +5263,6 @@ export default function supervisorWorkerExtension(pi: ExtensionAPI) {
         ctx.ui.notify(`Auto delegation set to ${trimmed}`, "info");
       },
     });
-
-
 
   } catch (error) {
     const registration = globalThis.__PI_SUPERVISOR_WORKER_REGISTERED__;

@@ -1,14 +1,14 @@
+import { commandUsage } from "./lib/command-usage.ts";
 import { createSessionWork, isCancelledWork } from "./lib/session-work.ts";
 import { safePaths } from "./lib/secret-paths.ts";
 import { domainRenderers } from "./lib/domain-tool-renderers.ts";
 import { runReviewerRequest } from "./lib/reviewer-request.ts";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { spawn } from "node:child_process";
+import { getGitRepoRoot, readGitOutput } from "./lib/git.ts";
 import { readFile } from "node:fs/promises";
 import { relative } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -103,61 +103,9 @@ function buildReviewerProgressText(progress: ReviewProgress): string {
   ].filter(Boolean).join(" · ");
 }
 
-async function runGit(cwd: string, args: string[], signal?: AbortSignal, timeout = 15000): Promise<string> {
-  signal?.throwIfAborted();
-  return await new Promise<string>((resolve) => {
-    const proc = spawn("git", args, {
-      cwd,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-
-    let stdout = "";
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
-
-    const finish = (value: string) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (onAbort) signal?.removeEventListener("abort", onAbort);
-      resolve(value);
-    };
-
-    if (timeout > 0) {
-      timer = setTimeout(() => {
-        proc.kill("SIGTERM");
-        finish("");
-      }, timeout);
-    }
-
-    proc.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-
-    proc.on("close", (code) => {
-      finish(code === 0 ? stdout.trimEnd() : "");
-    });
-    proc.on("error", () => finish(""));
-
-    if (signal) {
-      onAbort = () => {
-        proc.kill("SIGTERM");
-        finish("");
-      };
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
-    }
-  });
-}
-
-async function maybeRunGit(cwd: string, args: string[], signal?: AbortSignal, timeout = 15000): Promise<string> {
-  try {
-    return await runGit(cwd, args, signal, timeout);
-  } catch (error) {
-    signal?.throwIfAborted();
-    throw error;
-  }
+async function runGit(cwd: string, args: string[], signal?: AbortSignal, timeout?: number): Promise<string> {
+  const stdout = await readGitOutput(cwd, args, signal, timeout);
+  return stdout?.trimEnd() ?? "";
 }
 
 async function collectUntrackedSnippets(repoRoot: string, files: string[], signal?: AbortSignal): Promise<string> {
@@ -187,7 +135,7 @@ async function collectUntrackedSnippets(repoRoot: string, files: string[], signa
 }
 
 async function collectGitContext(cwd: string, signal?: AbortSignal) {
-  const repoRoot = await maybeRunGit(cwd, ["rev-parse", "--show-toplevel"], signal);
+  const repoRoot = await getGitRepoRoot(cwd, signal, 15_000);
   if (!repoRoot) {
     return {
       ok: false as const,
@@ -198,12 +146,12 @@ async function collectGitContext(cwd: string, signal?: AbortSignal) {
     };
   }
 
-  const status = await maybeRunGit(cwd, ["status", "--short"], signal);
-  const stagedFiles = (await maybeRunGit(repoRoot, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--diff-filter=ACMRD"], signal))
+  const status = await runGit(cwd, ["status", "--short"], signal);
+  const stagedFiles = (await runGit(repoRoot, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--diff-filter=ACMRD"], signal))
     .split("\0").filter(Boolean);
-  const unstagedFiles = (await maybeRunGit(repoRoot, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--diff-filter=ACMRD"], signal))
+  const unstagedFiles = (await runGit(repoRoot, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--diff-filter=ACMRD"], signal))
     .split("\0").filter(Boolean);
-  const untrackedFiles = (await maybeRunGit(repoRoot, ["ls-files", "-z", "--others", "--exclude-standard"], signal))
+  const untrackedFiles = (await runGit(repoRoot, ["ls-files", "-z", "--others", "--exclude-standard"], signal))
     .split("\0").filter(Boolean);
 
   const changedFiles = unique([...stagedFiles, ...unstagedFiles, ...untrackedFiles]);
@@ -220,7 +168,7 @@ async function collectGitContext(cwd: string, signal?: AbortSignal) {
   const staged = await safePaths(stagedFiles, repoRoot);
   const unstaged = await safePaths(unstagedFiles, repoRoot);
   const diff = (files: string[], cached: boolean, patch: boolean) => files.length === 0 ? Promise.resolve("")
-    : maybeRunGit(repoRoot, ["diff", ...(cached ? ["--cached"] : []), "--no-ext-diff", "--no-textconv", "--no-renames",
+    : runGit(repoRoot, ["diff", ...(cached ? ["--cached"] : []), "--no-ext-diff", "--no-textconv", "--no-renames",
         ...(patch ? ["--minimal", "--unified=12"] : ["--stat", "--summary"]), "--",
         ...files.map((file) => `:(literal)${file}`)], signal, 20000);
   const stagedStat = await diff(staged, true, false);
@@ -415,7 +363,7 @@ export default function (pi: ExtensionAPI) {
         }),
       ),
       stage: Type.Optional(
-        StringEnum(["interim", "final"] as const, {
+        Type.Union([Type.Literal("interim"), Type.Literal("final")], {
           description: "Review stage. interim uses a cheaper model for early checks. final uses the current active model. Defaults to interim.",
         }),
       ),
@@ -459,13 +407,18 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("review", {
     description: "Run a reviewer subagent on current git changes. Usage: /review [interim|final] [focus or context]",
     handler: async (args, ctx) => {
+      const work = sessionWork.start(ctx.signal);
+      const recordUsage = commandUsage(pi, "review", work);
       try {
         const trimmed = args.trim();
         const stageMatch = trimmed.match(/^(interim|final)\b/i);
         const stage = stageMatch?.[1]?.toLowerCase() as "interim" | "final" | undefined;
         const rest = stage ? trimmed.slice(stageMatch?.[0].length ?? 0).trim() : trimmed;
         ctx.ui.notify("Reviewer subagent: collecting context and reviewing changes...", "info");
-        const result = await runReview(ctx, { stage, context: rest || undefined }, ctx.signal);
+        const result = await runReview(ctx, { stage, context: rest || undefined }, work.signal);
+        work.assertCurrent();
+        work.signal.throwIfAborted();
+        recordUsage(result.subagentMetrics);
         const id = randomUUID();
         const generatedAt = Date.now();
         const sessionKey = getStatuslineSessionKey(ctx);
@@ -491,9 +444,11 @@ export default function (pi: ExtensionAPI) {
           source: "command",
         });
       } catch (error) {
-        if (isCancelledWork(error)) return;
+        if (!work.isCurrent() || isCancelledWork(error)) return;
         const message = error instanceof Error ? error.message : String(error);
         ctx.ui.notify(`Reviewer subagent failed: ${message}`, "error");
+      } finally {
+        work.dispose();
       }
     },
   });

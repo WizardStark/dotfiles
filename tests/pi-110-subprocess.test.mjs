@@ -120,6 +120,9 @@ test("explicit /advisor remains available, but plain mode disables both entry po
     assert.equal(api.messages.length, 1);
     assert.equal(api.messages[0].customType, "advisor-task-packet");
     assert.equal(api.messages[0].details.source, "command");
+    assert.equal(api.usageEntries.length, 1);
+    assert.equal(api.usageEntries[0].kind, "advisor");
+    assert.deepEqual(api.usageEntries[0].usage, api.messages[0].details.subagentMetrics.usage);
     assert.equal(metrics.length, 1);
     assert.equal(metrics[0].id, api.messages[0].details.id);
 
@@ -174,12 +177,12 @@ test("worker/scout fixture callbacks populate live activity and terminal failure
   await api.emit("session_start", {}, context);
   let sawLiveTool = false;
   api.events.on("subagent:metrics", (event) => assert.equal(event.id, "fixture-parent"));
-  const result = await api.tools.get("delegate_worker").execute("fixture-parent", { objective: "fixture", tools: [], validationCommands: [] },
+  const result = await api.tools.get("delegate_worker").execute("fixture-parent", { objective: "fixture", workerModel: "test/fixture", tools: [], validationCommands: [] },
     undefined, (update) => { if (update.content[0]?.text?.includes("bash")) sawLiveTool = true; }, context);
   assert.equal(result.isError, false); assert.equal(result.details.status, "completed");
   assert.equal(result.usage.cost.total, 1); assert.equal(result.details.id, "fixture-parent");
   assert.equal(sawLiveTool, true, "the formerly out-of-scope callback reaches the activity recorder");
-  const failure = await api.tools.get("delegate_scout").execute("fixture-parent", { objective: "abort-fixture", tools: ["read"] },
+  const failure = await api.tools.get("delegate_scout").execute("fixture-parent", { objective: "abort-fixture", scoutModel: "test/fixture", tools: ["read"] },
     undefined, undefined, context);
   assert.equal(failure.isError, true); assert.equal(failure.details.status, "blocked");
   assert.equal(failure.usage.cost.total, 2, "history text does not hide an aborted response's usage");
@@ -193,7 +196,7 @@ test("worker fixture retry usage reaches native results", async () => {
   const context = ctx(); await api.emit("session_start", {}, context);
   const previous = process.env.FIXTURE_COUNTER; process.env.FIXTURE_COUNTER = counter;
   try {
-    const result = await api.tools.get("delegate_worker").execute("retry-parent", { objective: "retry-fixture", tools: [], validationCommands: [] },
+    const result = await api.tools.get("delegate_worker").execute("retry-parent", { objective: "retry-fixture", workerModel: "test/fixture", tools: [], validationCommands: [] },
       undefined, undefined, context);
     assert.equal(result.isError, false); assert.equal(result.usage.cost.total, 3);
   } finally {
@@ -208,7 +211,7 @@ test("branch replacement cancels fixture processes and suppresses all late logs/
   const context = ctx(); await api.emit("session_start", {}, context);
   let ready; const started = new Promise(resolve => { ready = resolve; });
   const metrics = []; api.events.on("subagent:metrics", event => metrics.push(event));
-  const pending = api.tools.get("delegate_worker").execute("stale-parent", { objective: "delay-fixture", tools: [], validationCommands: [] }, undefined,
+  const pending = api.tools.get("delegate_worker").execute("stale-parent", { objective: "delay-fixture", workerModel: "test/fixture", tools: [], validationCommands: [] }, undefined,
     (update) => { if (update.content[0]?.text?.includes("bash")) ready(); }, context);
   const rejected = assert.rejects(pending, /session was replaced/);
   await started; await api.emit("session_tree", {}, context);

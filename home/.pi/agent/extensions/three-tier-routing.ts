@@ -1,3 +1,4 @@
+import { commandUsage } from "./lib/command-usage.ts";
 import { resolveSubagentAuth, type SubagentAuth } from "./lib/subagent-auth.ts";
 import { createSessionWork, isCancelledWork } from "./lib/session-work.ts";
 import { domainRenderers } from "./lib/domain-tool-renderers.ts";
@@ -268,12 +269,19 @@ export default function threeTierRouting(pi: ExtensionAPI) {
         ctx.ui.notify("Usage: /advisor [task]", "error");
         return;
       }
-      if (await readWorkflowMode() === "plain") {
-        ctx.ui.notify("Consulting the advisor is disabled in plain mode.", "warning");
-        return;
-      }
+      const work = sessionWork.start(ctx.signal);
+      const recordUsage = commandUsage(pi, "advisor", work);
       try {
-        const result = await runAdvisorWithActivity(ctx, task, ctx.signal);
+        if (await readWorkflowMode() === "plain") {
+          ctx.ui.notify("Consulting the advisor is disabled in plain mode.", "warning");
+          return;
+        }
+        work.assertCurrent();
+        work.signal.throwIfAborted();
+        const result = await runAdvisorWithActivity(ctx, task, work.signal);
+        work.assertCurrent();
+        work.signal.throwIfAborted();
+        recordUsage(result.metrics);
         const details = packetDetails(result, "command");
         emitAdvisorMetrics(pi, ctx, details);
         if (result.isError) {
@@ -288,8 +296,10 @@ export default function threeTierRouting(pi: ExtensionAPI) {
           details,
         });
       } catch (error) {
-        if (isCancelledWork(error)) return;
+        if (!work.isCurrent() || isCancelledWork(error)) return;
         ctx.ui.notify(`Astra advisor failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+      } finally {
+        work.dispose();
       }
     },
   });
