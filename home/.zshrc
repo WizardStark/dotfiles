@@ -143,6 +143,31 @@ git_grep_all() {
     return 0
 }
 
+# Stages all untracked files in the current git repository as blank files (single newline files).
+# Useful for piecewise reviewing of new files (by means of staging reviewed hunks), 
+# mini.diff does not support staging hunks unless the file is already tracked.
+git_add_blank() (
+    emulate -L zsh
+    setopt pipe_fail
+
+    local root blob file mode
+    root=$(git rev-parse --show-toplevel) || return
+    cd -- "$root" || return
+
+    blob=$(printf '\n' | git hash-object -w --stdin) || return
+
+    git ls-files --others --exclude-standard -z |
+        while IFS= read -r -d '' file; do
+            # Skip symlinks, directories, and other non-regular files.
+            [[ -f "$file" && ! -L "$file" ]] || continue
+
+            mode=100644
+            [[ -x "$file" ]] && mode=100755
+            printf '%s %s\t%s\0' "$mode" "$blob" "$file"
+        done |
+        git update-index -z --index-info
+)
+
 if [ -v NVIM ]; then
     export GIT_EDITOR='nvr --remote-wait'
     alias nvim="nvim --server $NVIM --remote"
@@ -341,6 +366,7 @@ alias gsgp='gs && gp'
 alias gsbl=show_blame
 alias gfc="git add . && gc --amend --no-edit"
 alias glc="gwip && gunwip"
+alias gab='git_add_blank'
 alias vup='nvim --headless "+PackUpdate" +qa'
 
 if require mise && require usage; then
